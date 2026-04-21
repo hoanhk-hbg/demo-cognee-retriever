@@ -68,16 +68,29 @@ class APIClient:
             json={"email": email}
         )
 
-    def ingest(self, repo_path: str, dataset_name: str, email: str, node_set: List[str] = None) -> dict:
-        return self._make_request(
-            "POST", "/api/tools/ingest",
-            json={
-                "repo_path": repo_path,
+    def ingest(self, files, dataset_name: str, email: str, node_set: List[str] = None) -> dict:
+        """Send files directly to ingest endpoint via multipart/form-data"""
+        url = f"{self.base_url}/api/tools/ingest"
+        try:
+            # Prepare files and form data
+            file_list = [("files", (f.name, f.getvalue(), "application/octet-stream")) for f in files]
+            data = {
                 "dataset_name": dataset_name,
                 "email": email,
                 "node_set": node_set or []
             }
-        )
+            response = requests.post(url, files=file_list, data=data, timeout=self.timeout)
+            response.raise_for_status()
+            return response.json() if response.text else {}
+        except requests.exceptions.Timeout:
+            raise Exception(f"Request timeout after {self.timeout}s")
+        except requests.exceptions.ConnectionError:
+            raise Exception(f"Cannot connect to API at {self.base_url}")
+        except requests.exceptions.HTTPError as e:
+            detail = e.response.json().get("detail", str(e)) if e.response.text else str(e)
+            raise Exception(f"API Error: {detail}")
+        except Exception as e:
+            raise Exception(f"Request failed: {str(e)}")
 
     def health_check(self) -> dict:
         return self._make_request("GET", "/health")
@@ -198,7 +211,7 @@ def init_session_state():
         # ingest form
         "ds_ingest_status": "",
         "ds_ingest_success": False,
-        "ds_ingest_saved_path": "",   # temp dir path after upload
+        "ds_ingest_uploaded_files": None,   # uploaded files list
         # delete form
         "ds_delete_dataset_id": "",
         "ds_delete_status": "",
@@ -240,24 +253,24 @@ def load_datasets():
     except Exception as e:
         st.session_state.ds_page_message = f"Failed to load datasets: {str(e)}"
 
-def ingest_data(repo_path: str, dataset_name: str):
+def ingest_data(uploaded_files: List, dataset_name: str):
     if not st.session_state.user_logged_in:
         st.session_state.ds_ingest_status = "Please login first"
         st.session_state.ds_ingest_success = False
         return
 
-    if not repo_path or not dataset_name:
+    if not uploaded_files or not dataset_name:
         st.session_state.ds_ingest_status = "Please upload at least one file and enter a knowledge base name"
         st.session_state.ds_ingest_success = False
         return
 
     try:
         with st.spinner("Ingesting data — this may take a while…"):
-            response = api_client.ingest(repo_path, dataset_name, st.session_state.user_id)
+            response = api_client.ingest(uploaded_files, dataset_name, st.session_state.user_id)
 
         st.session_state.ds_ingest_status = response.get("status", "Data ingestion started successfully")
         st.session_state.ds_ingest_success = True
-        st.session_state.ds_ingest_saved_path = ""  # reset after successful ingest
+        st.session_state.ds_ingest_uploaded_files = None  # reset after successful ingest
         load_datasets()
     except Exception as e:
         st.session_state.ds_ingest_status = f"Ingestion failed: {str(e)}"
@@ -346,25 +359,15 @@ with tab_ingest:
             help="Select one or more files from your local machine",
         )
 
-        # Save uploaded files to a temp dir and track the path
+        # Store uploaded files directly (no temp directory needed)
         if uploaded_files:
-            if not st.session_state.ds_ingest_saved_path:
-                tmp_dir = tempfile.mkdtemp(prefix="cognee_ingest_")
-                st.session_state.ds_ingest_saved_path = tmp_dir
-            else:
-                tmp_dir = st.session_state.ds_ingest_saved_path
-                pathlib.Path(tmp_dir).mkdir(parents=True, exist_ok=True)
-
-            for uf in uploaded_files:
-                dest = pathlib.Path(tmp_dir) / uf.name
-                dest.write_bytes(uf.read())
-
+            st.session_state.ds_ingest_uploaded_files = uploaded_files
             st.caption(
                 f"📁 {len(uploaded_files)} file(s) ready · "
                 + ", ".join(f"`{uf.name}`" for uf in uploaded_files)
             )
         else:
-            st.session_state.ds_ingest_saved_path = ""
+            st.session_state.ds_ingest_uploaded_files = None
 
         # ---- Knowledge base name ----
         dataset_name_input = st.text_input(
@@ -376,7 +379,7 @@ with tab_ingest:
         st.markdown("")  # spacing
 
         if st.button("🚀 Start Ingestion", type="primary", use_container_width=True):
-            ingest_data(st.session_state.ds_ingest_saved_path, dataset_name_input)
+            ingest_data(st.session_state.ds_ingest_uploaded_files, dataset_name_input)
 
     # Status feedback
     if st.session_state.ds_ingest_status:
